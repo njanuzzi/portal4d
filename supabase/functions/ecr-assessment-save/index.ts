@@ -1,25 +1,22 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+import { computeEcrScores } from "../_shared/ecrScore.ts";
 
 // === Salva respostas da ECR-R (apego adulto) ===
 //
 // 10 itens numa página só (sem paginação) — o front sempre chama esta
 // função uma única vez, já com finish=true e as 10 respostas completas.
 //
-// 2 subescalas (somas): ansiedade e evitacao. Sem escala global — o
-// instrumento só reporta as duas subescalas separadamente. Mesmo
-// mapeamento usado em src/lib/ecrScore.ts no frontend. Não há pontos de
-// corte validados pra população brasileira ainda.
+// 2 subescalas (somas, com inversão dos itens reversos de Evitação): ver
+// supabase/functions/_shared/ecrScore.ts, que é a mesma lógica usada em
+// src/lib/ecrScore.ts no frontend (duplicada intencionalmente — ver
+// comentário lá). Não há pontos de corte validados pra população brasileira
+// ainda.
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
   Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!
 );
-
-const SUBSCALES: Record<string, number[]> = {
-  ansiedade: [2, 4, 6, 8, 10],
-  evitacao: [1, 3, 5, 7, 9],
-};
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -88,10 +85,12 @@ serve(async (req) => {
       return json({ error: `Faltam respostas: ${answeredCount}/${totalQuestions}` }, 400);
     }
 
-    const subscaleSums = Object.entries(SUBSCALES).map(([key, questionNumbers]) => {
-      const sum = questionNumbers.reduce((total, qn) => total + (mergedAnswers[String(qn)] ?? 0), 0);
-      return { key, sum };
-    });
+    let subscaleScores;
+    try {
+      subscaleScores = computeEcrScores(mergedAnswers);
+    } catch (scoreError) {
+      return json({ error: String(scoreError instanceof Error ? scoreError.message : scoreError) }, 400);
+    }
 
     const { error: updateError } = await supabase
       .from("client_ecr_assessments")
@@ -101,7 +100,7 @@ serve(async (req) => {
 
     console.log(`[ecr-assessment-save] assessment ${assessmentId} finalizado e calculado`);
 
-    return json({ ok: true, scores: { subscales: subscaleSums } });
+    return json({ ok: true, scores: { subscales: subscaleScores } });
   } catch (err) {
     console.error("[ecr-assessment-save] Erro inesperado:", err);
     return json({ error: String(err) }, 500);

@@ -89,8 +89,10 @@ export function ECRResponseDetail() {
     );
   }
 
-  const subscales = computeEcrScores(assessment.raw_answers);
   const incomplete = assessment.status === 'in_progress';
+  // computeEcrScores lança erro se faltar resposta — só chamamos quando o
+  // preenchimento está completo (ver ramo `incomplete` abaixo).
+  const subscales = incomplete ? [] : computeEcrScores(assessment.raw_answers);
 
   return (
     <div className="p-6 max-w-3xl mx-auto">
@@ -135,7 +137,9 @@ export function ECRResponseDetail() {
               <CardBody>
                 <p className="text-xs font-medium text-dark/40 mb-1">{s.label}</p>
                 <p className="text-2xl font-semibold text-dark font-serif">{s.sum}</p>
-                <p className="text-xs text-dark/40 mt-1">Soma de 5 itens (5 a 35)</p>
+                <p className="text-xs text-dark/40 mt-1">
+                  Soma de 5 itens (5 a 35) · média {s.average.toFixed(1)}
+                </p>
               </CardBody>
             </Card>
           ))}
