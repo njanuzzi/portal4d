@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { ArrowLeft, ChevronDown, ChevronUp, BookOpen, PenLine, Clock } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronUp, BookOpen, PenLine, Clock, Download } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import { Card, CardBody } from '../../components/ui/Card';
+import { Button } from '../../components/ui/Button';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { PageSpinner } from '../../components/ui/Spinner';
-import { formatDateLong } from '../../lib/format';
+import { formatDateLong, todayISO } from '../../lib/format';
+import { downloadCsv } from '../../lib/schemaCsv';
+import { EvolutionChart, type EvolutionPoint } from '../../components/client/EvolutionChart';
 import type { Profile, DiaryEntry, EntryAnswer, DiaryQuestion, Diary, DayNote } from '../../lib/database.types';
 
 interface EntryWithDetails extends DiaryEntry {
@@ -33,6 +36,36 @@ function toLocalISODate(isoString: string) {
 }
 
 type Tab = 'diary' | 'notes';
+type Period = '30d' | 'this_month' | 'last_month' | 'all';
+
+const PERIOD_OPTIONS: { value: Period; label: string }[] = [
+  { value: '30d', label: 'Últimos 30 dias' },
+  { value: 'this_month', label: 'Este mês' },
+  { value: 'last_month', label: 'Mês passado' },
+  { value: 'all', label: 'Tudo' },
+];
+
+// Datas de diário são "YYYY-MM-DD" (sem hora) — comparar como string evita
+// qualquer problema de fuso horário que surgiria convertendo pra Date.
+function periodRange(period: Period): { start: string | null; end: string | null } {
+  const today = todayISO();
+  if (period === 'all') return { start: null, end: null };
+  if (period === '30d') {
+    const d = new Date(`${today}T00:00:00`);
+    d.setDate(d.getDate() - 30);
+    return { start: d.toISOString().split('T')[0], end: today };
+  }
+  const now = new Date(`${today}T00:00:00`);
+  const monthOffset = period === 'last_month' ? -1 : 0;
+  const start = new Date(now.getFullYear(), now.getMonth() + monthOffset, 1);
+  const end = new Date(now.getFullYear(), now.getMonth() + monthOffset + 1, 0);
+  const toISO = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return { start: toISO(start), end: toISO(end) };
+}
+
+function csvEscape(value: string): string {
+  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
 
 export function ClientEntries() {
   const { id } = useParams<{ id: string }>();
@@ -42,6 +75,7 @@ export function ClientEntries() {
   const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<Tab>('diary');
+  const [period, setPeriod] = useState<Period>('this_month');
 
   useEffect(() => {
     if (!id) return;
@@ -78,16 +112,69 @@ export function ClientEntries() {
     });
   };
 
-  if (loading) return <PageSpinner />;
+  const { start: periodStart, end: periodEnd } = periodRange(period);
+  const inPeriod = (date: string) => (!periodStart || date >= periodStart) && (!periodEnd || date <= periodEnd);
 
-  // Group notes by local date
-  const notesByDate = notes.reduce<Record<string, DayNote[]>>((acc, note) => {
-    const date = toLocalISODate(note.noted_at);
-    if (!acc[date]) acc[date] = [];
-    acc[date].push(note);
-    return acc;
-  }, {});
+  const filteredEntries = useMemo(
+    () => entries.filter((e) => inPeriod(e.date)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [entries, period]
+  );
+  const filteredNotes = useMemo(
+    () => notes.filter((n) => inPeriod(toLocalISODate(n.noted_at))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [notes, period]
+  );
+
+  // Pontos do gráfico: só perguntas tipo "scale", uma série por pergunta,
+  // na ordem em que elas aparecem nos diários (mesmo padrão do gráfico
+  // equivalente no lado da cliente, em ClientHome.tsx).
+  const { evolutionData, evolutionQuestions } = useMemo(() => {
+    const questionOrder: string[] = [];
+    const byDate = new Map<string, EvolutionPoint>();
+    const sorted = [...filteredEntries].sort((a, b) => a.date.localeCompare(b.date));
+    for (const entry of sorted) {
+      for (const answer of entry.answers) {
+        if (answer.question.type !== 'scale' || answer.answer_value === null) continue;
+        const q = answer.question.text;
+        if (!questionOrder.includes(q)) questionOrder.push(q);
+        const point = byDate.get(entry.date) ?? { date: entry.date };
+        point[q] = answer.answer_value;
+        byDate.set(entry.date, point);
+      }
+    }
+    return { evolutionData: [...byDate.values()], evolutionQuestions: questionOrder };
+  }, [filteredEntries]);
+
+  const handleExportCsv = () => {
+    const rows: string[][] = [['Data', 'Diário', 'Pergunta', 'Resposta']];
+    const sorted = [...filteredEntries].sort((a, b) => b.date.localeCompare(a.date));
+    for (const entry of sorted) {
+      const sortedAnswers = [...entry.answers].sort((a, b) => a.question.order_num - b.question.order_num);
+      for (const answer of sortedAnswers) {
+        const value = answer.question.type === 'emotion'
+          ? (answer.answer_text ?? '').split('|').map((s) => s.trim()).filter(Boolean).join('; ')
+          : (answer.answer_text ?? answer.answer_value?.toString() ?? '');
+        rows.push([formatDateLong(entry.date), entry.diary?.name ?? '', answer.question.text, value]);
+      }
+    }
+    const csv = rows.map((row) => row.map(csvEscape).join(',')).join('\n');
+    const label = PERIOD_OPTIONS.find((p) => p.value === period)?.label ?? period;
+    downloadCsv(`diario-${client?.name ?? 'cliente'}-${label}.csv`, csv);
+  };
+
+  // Agrupa as anotações filtradas por data local.
+  const notesByDate = useMemo(() => {
+    return filteredNotes.reduce<Record<string, DayNote[]>>((acc, note) => {
+      const date = toLocalISODate(note.noted_at);
+      if (!acc[date]) acc[date] = [];
+      acc[date].push(note);
+      return acc;
+    }, {});
+  }, [filteredNotes]);
   const noteDates = Object.keys(notesByDate).sort((a, b) => b.localeCompare(a));
+
+  if (loading) return <PageSpinner />;
 
   return (
     <div className="p-6 max-w-3xl mx-auto">
@@ -98,10 +185,35 @@ export function ClientEntries() {
         </Link>
         <h1 className="text-2xl font-semibold text-dark font-serif">{client?.name || 'Cliente'}</h1>
         <p className="text-dark/50 text-sm mt-1">
-          {entries.length} registro{entries.length !== 1 ? 's' : ''} de diário
+          {filteredEntries.length} registro{filteredEntries.length !== 1 ? 's' : ''} de diário
           {' · '}
-          {notes.length} anotaç{notes.length !== 1 ? 'ões' : 'ão'}
+          {filteredNotes.length} anotaç{filteredNotes.length !== 1 ? 'ões' : 'ão'}
+          {' · '}
+          no período selecionado
         </p>
+      </div>
+
+      {/* Período */}
+      <div className="flex items-center justify-between gap-3 flex-wrap mb-4">
+        <div className="flex gap-1.5 flex-wrap">
+          {PERIOD_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              onClick={() => setPeriod(opt.value)}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-colors ${
+                period === opt.value
+                  ? 'bg-petrol-700 text-white border-petrol-700'
+                  : 'bg-white text-dark/60 border-beige-300 hover:border-petrol-300'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+        <Button variant="secondary" onClick={handleExportCsv} disabled={filteredEntries.length === 0}>
+          <Download size={16} />
+          Exportar CSV
+        </Button>
       </div>
 
       {/* Tabs */}
@@ -114,8 +226,8 @@ export function ClientEntries() {
         >
           <BookOpen size={15} />
           Registros do Diário
-          {entries.length > 0 && (
-            <span className="bg-petrol-100 text-petrol-700 text-xs rounded-full px-1.5 py-0.5">{entries.length}</span>
+          {filteredEntries.length > 0 && (
+            <span className="bg-petrol-100 text-petrol-700 text-xs rounded-full px-1.5 py-0.5">{filteredEntries.length}</span>
           )}
         </button>
         <button
@@ -126,19 +238,27 @@ export function ClientEntries() {
         >
           <PenLine size={15} />
           Anotações
-          {notes.length > 0 && (
-            <span className="bg-amber-100 text-amber-700 text-xs rounded-full px-1.5 py-0.5">{notes.length}</span>
+          {filteredNotes.length > 0 && (
+            <span className="bg-amber-100 text-amber-700 text-xs rounded-full px-1.5 py-0.5">{filteredNotes.length}</span>
           )}
         </button>
       </div>
 
       {/* ── Aba Diário ── */}
       {activeTab === 'diary' && (
-        entries.length === 0 ? (
-          <EmptyState title="Nenhum registro ainda" description="O cliente ainda não respondeu o diário" />
+        filteredEntries.length === 0 ? (
+          <EmptyState title="Nenhum registro no período" description="O cliente não respondeu o diário nesse intervalo" />
         ) : (
           <div className="space-y-3">
-            {entries.map((entry) => {
+            {evolutionQuestions.length > 0 && (
+              <Card>
+                <CardBody>
+                  <h3 className="text-sm font-semibold text-dark font-serif mb-1">Evolução no período</h3>
+                  <EvolutionChart data={evolutionData} questions={evolutionQuestions} />
+                </CardBody>
+              </Card>
+            )}
+            {filteredEntries.map((entry) => {
               const isOpen = expanded.has(entry.id);
               const sortedAnswers = [...entry.answers].sort((a, b) => a.question.order_num - b.question.order_num);
 
@@ -196,8 +316,8 @@ export function ClientEntries() {
 
       {/* ── Aba Anotações ── */}
       {activeTab === 'notes' && (
-        notes.length === 0 ? (
-          <EmptyState title="Nenhuma anotação ainda" description="O cliente ainda não fez anotações do dia" />
+        filteredNotes.length === 0 ? (
+          <EmptyState title="Nenhuma anotação no período" description="O cliente não fez anotações nesse intervalo" />
         ) : (
           <div className="space-y-6">
             {noteDates.map(date => (
